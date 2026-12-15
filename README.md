@@ -1,5 +1,18 @@
 # quant-execution
 
+## 第一次重放成交
+
+在仓库根目录按 [Install](#install) 安装开发锁定环境，运行
+`python -m pytest -q tests/test_matching.py tests/test_ledger.py`。
+[撮合样例](tests/test_matching.py)展示如何提交订单并检查成交量和价格，[账本样例](tests/test_ledger.py)核对余额。
+应用入口是 Python API `DeterministicRunEngine.replay`。传入带可用时间的事件与策略，核对成交、账本及结果哈希。
+
+- K 线、逐笔与最优报价、深度盘口分别看 `BarMatchingModel`、`TradeBBOModel`、`L2MatchingModel`。
+- 港股日频用 `HKDailyExecution` 并提供结算日历，多策略共用资金见[共享账户](docs/SHARED_CAPITAL.md)。
+
+**Studio** 的库存做市模板 `inventory-market-making` 选择 `quant-institutional` 运行环境，
+输入目录由 `QUANT_INSTITUTIONAL_INPUT` 指定。模拟账户模板另由 quant-paper-sim 管理，须遵守其执行引擎版本约束。
+
 The additive [shared-capital research account](docs/SHARED_CAPITAL.md) supports
 continuous sleeve allocation, explicit settlement/FX, margin states and checkpoints.
 
@@ -30,6 +43,7 @@ This project never sends live orders.
 
 ```bash
 python -m venv .venv
+source .venv/bin/activate  # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 python -m pip install --requirement requirements.lock
 python -m pip check
 python -m pip install --no-deps --no-build-isolation --editable .
