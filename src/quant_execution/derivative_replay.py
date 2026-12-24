@@ -7,16 +7,48 @@ import hashlib
 import html
 import json
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from quant_data_kit.derivatives.models import decimal
 
 from .derivatives import DerivativeAccount
 
 
+def _open_time(bundle, q):
+    """Earliest modeled session open. Bar timestamps are not historical opens."""
+    if bundle.manifest["evidence_kind"] == "synthetic":
+        return q.at
+    contract = bundle.contract(q.instrument_id)
+    day = date.fromisoformat(q.session)
+    if contract.venue == "CFE" and contract.product == "VX":
+        stamp = datetime.combine(day - timedelta(days=1), time(17), ZoneInfo("America/Chicago"))
+    elif contract.venue == "NSE" and contract.product in {
+        "NIFTY",
+        "BANKNIFTY",
+        "MIDCPNIFTY",
+        "FINNIFTY",
+        "NIFTYNXT50",
+    }:
+        stamp = datetime.combine(day, time(9, 15), ZoneInfo("Asia/Kolkata"))
+    else:
+        # Other historical inputs must declare synchronized modeled opening times.
+        source = bundle.manifest.get("source", {})
+        raw = source.get("session_opens", {}).get(q.session)
+        if not raw:
+            raise ValueError(f"no modeled open declared for {contract.venue} {q.session}")
+        stamp = datetime.fromisoformat(raw)
+        if stamp.tzinfo is None:
+            raise ValueError("session opening time must include a timezone")
+    if stamp > q.at:
+        raise ValueError("modeled open follows bar timestamp")
+    return stamp.astimezone(timezone.utc)
+
+
 def replay(bundle, config, decide):
-    """Decide after an observed bar; execute at the NEXT bar's modeled open.
+    """Decide after an observed bar; execute the latest known target at a later open.
 
     ``decide`` receives only the latest synchronized, available quotes and time.
     Fees and adverse tick slippage apply to every fill. Daily-bar fills are a
@@ -25,6 +57,8 @@ def replay(bundle, config, decide):
     bundle.require_mode("replay")
     groups = defaultdict(dict)
     for q in bundle.quotes:
+        if q.instrument_id in groups[q.session]:
+            raise ValueError("duplicate contract within daily session")
         groups[q.session][q.instrument_id] = q
     sessions = sorted(groups)
     start, end = config.get("start") or sessions[0], config.get("end") or sessions[-1]
@@ -50,7 +84,10 @@ def replay(bundle, config, decide):
         }
     ]
     positions, decisions = [], []
-    pending, decision_at = {}, None
+    pending = deque()
+    executed = []
+    last_bar = None
+    last_available = None
     for index, session in enumerate(sessions):
         observed = groups[session]
         stamps = {q.at for q in observed.values()}
@@ -58,12 +95,33 @@ def replay(bundle, config, decide):
             raise ValueError(
                 "daily basket replay needs synchronized observations; normalize session timestamps"
             )
-        fill_at = next(iter(stamps))
+        bar_at = next(iter(stamps))
+        openings = {_open_time(bundle, q) for q in observed.values()}
+        if len(openings) != 1:
+            raise ValueError("synchronized session opens required")
+        fill_at = next(iter(openings))
         available = max(q.available_at for q in observed.values())
+        if last_bar is not None and fill_at <= last_bar:
+            raise ValueError("non-increasing or overlapping daily bars")
+        if last_available is not None and available <= last_available:
+            raise ValueError("daily publication times must increase strictly")
+        last_bar, last_available = bar_at, available
         if index:
-            if decision_at >= fill_at:
-                raise ValueError("next bar opens before the previous decision becomes available")
-            target = {} if index == len(sessions) - 1 else pending
+            # A signal released after the open waits. Retain current positions
+            # when there is no fresh target. A predeclared exit overrides signals.
+            ready = None
+            while pending and pending[0][0] < fill_at:
+                ready = pending.popleft()
+            forced = index == len(sessions) - 1
+            if forced:
+                target = {}
+            elif ready is not None:
+                target = ready[1]
+            else:
+                target = {
+                    i: decimal(v) for i, v in account.snapshot()["positions"].items() if decimal(v)
+                }
+
             legs = []
             active_ids = {i for i, q in account.snapshot()["positions"].items() if decimal(q) != 0}
             for instrument_id in sorted(active_ids | set(target)):
@@ -95,13 +153,24 @@ def replay(bundle, config, decide):
                     legs.append((instrument_id, delta, q.open))
             if legs:
                 account.trade_batch(legs, fill_at, f"basket:{session}")
+                executed.append(
+                    {
+                        "session": session,
+                        "decision_at": None if forced else ready[0].isoformat(),
+                        "fill_at": fill_at.isoformat(),
+                        "reason": "scheduled_final_exit" if forced else "eligible_open",
+                        "targets": {i: str(decimal(v)) for i, v in target.items()},
+                    }
+                )
+        # Economic marks are dated at bar end. Signal callbacks receive the
+        # later publication timestamp, never the private settlement ledger.
         for instrument_id, qty in account.snapshot()["positions"].items():
             if decimal(qty) == 0:
                 continue
             c, q = bundle.contract(instrument_id), observed.get(instrument_id)
             if q is None:
                 raise ValueError(f"missing held-position valuation for {instrument_id}")
-            if c.kind == "option" and available >= c.expiry:
+            if c.kind == "option" and bar_at >= c.expiry:
                 if c.settlement != "cash" or q.at != c.expiry or q.underlying_price is None:
                     raise ValueError(
                         "expiry replay requires a cash contract and exact underlying fixing; otherwise close earlier"
@@ -109,7 +178,7 @@ def replay(bundle, config, decide):
                 account.exercise(
                     instrument_id,
                     q.underlying_price,
-                    available,
+                    bar_at,
                     f"expiry:{session}:{instrument_id}",
                 )
             elif c.kind == "future":
@@ -118,10 +187,10 @@ def replay(bundle, config, decide):
                         "daily futures replay requires explicit positive settlement prices"
                     )
                 account.settle_future(
-                    instrument_id, q.settlement, available, f"settle:{session}:{instrument_id}"
+                    instrument_id, q.settlement, bar_at, f"settle:{session}:{instrument_id}"
                 )
             else:
-                account.mark(instrument_id, q.close, available, f"mark:{session}:{instrument_id}")
+                account.mark(instrument_id, q.close, bar_at, f"mark:{session}:{instrument_id}")
         snap = account.snapshot()
         if snap["margin_breach"]:
             raise ValueError(
@@ -152,17 +221,19 @@ def replay(bundle, config, decide):
             for i, q in observed.items()
             if bundle.contract(i).known_at <= available < bundle.contract(i).last_trade_at
         }
-        pending = decide(eligible, available) if index < len(sessions) - 1 else {}
-        if not isinstance(pending, dict) or any(i not in eligible for i in pending):
+        if index == len(sessions) - 1:
+            continue
+        target = decide(eligible, available)
+        if not isinstance(target, dict) or any(i not in eligible for i in target):
             raise ValueError("decision selected a contract unavailable at decision time")
+        pending.append((available, dict(target)))
         decisions.append(
             {
                 "decision_at": available.isoformat(),
                 "session": session,
-                "targets": {i: str(decimal(v)) for i, v in pending.items()},
+                "targets": {i: str(decimal(v)) for i, v in target.items()},
             }
         )
-        decision_at = available
     account.validate_balance()
     bundle.verify_unchanged()
     return {
@@ -171,6 +242,7 @@ def replay(bundle, config, decide):
         "fills": account.fills,
         "lifecycle": account.lifecycle,
         "decisions": decisions,
+        "executions": executed,
         "ledger": [
             {
                 "transaction_id": tx.transaction_id,
