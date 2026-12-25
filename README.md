@@ -1,6 +1,6 @@
 # quant-execution
 
-## 第一次重放成交
+## 检查撮合与账本
 
 在仓库根目录按 [Install](#install) 安装开发锁定环境，运行
 `python -m pytest -q tests/test_matching.py tests/test_ledger.py`。
@@ -73,12 +73,9 @@ The package declares the `execution` layer through `[tool.quant-workspace]`, pub
 externally resolved dependency set. The lock covers runtime dependencies, the `dev` extra, and
 editable-build requirements for Python3.10-3.12. Every registry package is fixed to one exact
 version. The `dev` extra names Python3.10's conditional compatibility dependencies explicitly so
-a lock compiled on Python3.12 remains complete for the whole matrix. The internal package is also
-fixed to the reviewed research-data revision in this development branch:
-`quant-data-kit@7a8813b3d1e52f476f8fe51f05ea714be41a52bb`, from
-`https://github.com/PureSaber/quant-data-kit.git`. The project declaration and lock
-use the same immutable source as the US research stack in this branch, so a clean
-resolver does not combine incompatible direct URLs. Existing release tags remain unchanged.
+a lock compiled on Python3.12 remains complete for the whole matrix.
+The v0.4.1 release pinned `quant-data-kit@v0.6.1`. For the current checkout, see
+[pyproject.toml](pyproject.toml) and [requirements.lock](requirements.lock).
 
 Regenerate the lock only after reviewing dependency changes in `pyproject.toml`:
 
